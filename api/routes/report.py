@@ -1,9 +1,10 @@
+import json
 import os
 import secrets
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 from dotenv import load_dotenv
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
@@ -16,12 +17,22 @@ from actions.activity_splits import (
 )
 from actions.report_assets import load_report_assets
 from actions.report_html import build_activity_report_html, build_list_aggregates
-from api.serializers import df_to_records, record_from_series
+from api.deps import get_query_fn
+from api.routes.sports import (
+    _load_activity_assets,
+    _load_activity_summary,
+    _merge_activity_detail,
+)
+from api.serializers import df_to_records, record_from_series, sanitize_payload
 from utils import sql_queries as sql
 from api.sync_scheduler import get_last_run_status, trigger_manual_sync
 from utils.utils_gcp import (
+    REPORT_PUBLIC_BASE_URL,
+    REPORT_SHARE_EXPIRY_DAYS,
     publish_report_html,
+    publish_shared_activity_json,
     query_bigquery_live,
+    read_shared_activity_json,
     read_shared_report_html,
 )
 
@@ -36,6 +47,10 @@ class SplitListInput(BaseModel):
 class GenerateReportRequest(BaseModel):
     activity_id: int
     split_lists: list[SplitListInput] = Field(default_factory=list)
+
+
+class ShareActivityRequest(BaseModel):
+    activity_id: int
 
 
 class SyncRequest(BaseModel):
@@ -156,6 +171,10 @@ def _build_report_html(activity_id: int):
     power_profile, hr_series, track_points, telemetry_df = load_report_assets(
         activity_id, detail_row.get("startTimeLocal"), sport
     )
+    # Same folder as load_report_assets: the map PNG is rendered once, then served from GCS.
+    start_local = detail_row.get("startTimeLocal")
+    map_month = str(start_local)[:7] if start_local else date.today().strftime("%Y-%m")
+    map_cache_path = f"data/raw/{map_month}/{activity_id}/{activity_id}_map.png"
 
     html_doc = build_activity_report_html(
         detail_row,
@@ -167,8 +186,48 @@ def _build_report_html(activity_id: int):
         telemetry_df=telemetry_df,
         csv_splits_df=csv_df,
         avg_np_w=avg_np_w,
+        map_cache_path=map_cache_path,
     )
     return detail_row, html_doc
+
+
+@router.post("/share")
+def share_activity(body: ShareActivityRequest, query=Depends(get_query_fn)):
+    """Freeze the activity page's data. The link renders the SAME React page (/r/<token>),
+    so any section change in the app applies to shared links automatically."""
+    detail = _merge_activity_detail(
+        _load_activity_summary(body.activity_id, query),
+        _load_activity_assets(body.activity_id, query),
+    )
+    now = datetime.now(timezone.utc)
+    payload = {
+        "version": 1,
+        "activity_id": body.activity_id,
+        "created_at": now.isoformat(),
+        "expires_at": (now + timedelta(days=REPORT_SHARE_EXPIRY_DAYS)).isoformat(),
+        "detail": sanitize_payload(detail),
+    }
+    token = publish_shared_activity_json(json.dumps(payload))
+    if not token:
+        raise HTTPException(status_code=503, detail="Could not publish the share link (storage unavailable).")
+    return {
+        "activity_id": body.activity_id,
+        "share_url": f"{REPORT_PUBLIC_BASE_URL}/{token}",
+        "share_expiry_days": REPORT_SHARE_EXPIRY_DAYS,
+    }
+
+
+@router.get("/shared/{token}")
+def view_shared_activity(token: str):
+    """Frozen activity-page payload for /r/<token> (404 when unknown or expired)."""
+    raw = read_shared_activity_json(token)
+    if not raw:
+        raise HTTPException(status_code=404, detail="Shared activity not found.")
+    payload = json.loads(raw)
+    expires_at = payload.get("expires_at")
+    if expires_at and datetime.fromisoformat(expires_at) < datetime.now(timezone.utc):
+        raise HTTPException(status_code=404, detail="This share link has expired.")
+    return payload["detail"]
 
 
 @router.get("/r/{token}")

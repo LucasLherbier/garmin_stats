@@ -15,6 +15,7 @@ from actions.report_charts import (
     svg_bike_np_splits_table,
     svg_hr_zones,
     svg_hr_zones_from_seconds,
+    svg_bike_workout_chart,
     svg_pace_workout_chart,
     svg_power_curve,
     svg_power_skills,
@@ -717,13 +718,25 @@ def _telemetry_section(
     )
 
 
-def _run_body(laps: list[dict], hr_series, sport: str) -> str:
+def _activity_pace_label(activity_row) -> str | None:
+    """Same label as the app (api/routes/sports.py _pace_from_speed)."""
+    try:
+        avg_speed = float(activity_row.get("averageSpeed") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not avg_speed or avg_speed <= 0 or pd.isna(avg_speed):
+        return None
+    p_m, p_s = divmod(int(60 / avg_speed * 60), 60)
+    return f"{p_m}:{p_s:02d} /km"
+
+
+def _run_body(laps: list[dict], hr_series, sport: str, *, avg_pace_label: str | None = None) -> str:
     parts = []
     zones = _hr_zones_section(laps, hr_series, sport)
     if zones:
         parts.append(zones)
 
-    chart = svg_pace_workout_chart(laps)
+    chart = svg_pace_workout_chart(laps, avg_pace_label=avg_pace_label)
     if chart:
         parts.append(
             f'{_section_open("Workout analysis", sport)}'
@@ -744,6 +757,13 @@ def _bike_body(
     zones = _hr_zones_section(laps, hr_series, sport)
     if zones:
         parts.append(zones)
+
+    workout_chart = svg_bike_workout_chart(laps, avg_np_w=avg_np_w)
+    if workout_chart:
+        parts.append(
+            f'{_section_open("Workout analysis", sport)}'
+            f'<div class="chart-wrap">{workout_chart}</div></div>'
+        )
 
     if power_profile:
         curve = power_profile.get("power_curve") or {}
@@ -806,6 +826,7 @@ def _intro_html(
     effect_label: str | None = None,
     structure_summary: str | None = None,
     location_name: str | None = None,
+    map_cache_path: str | None = None,
 ) -> tuple[str, bool]:
     effect_html = ""
     if effect_label:
@@ -818,7 +839,7 @@ def _intro_html(
     map_html = ""
     uses_leaflet = False
     if track_points and len(track_points) >= 2:
-        map_html = html_route_map_embed(track_points)
+        map_html = html_route_map_embed(track_points, cache_path=map_cache_path)
 
     location_text = (location_name or "").strip()
     meta_line = " · ".join(part for part in (when, location_text) if part)
@@ -845,6 +866,7 @@ def build_activity_report_html(
     telemetry_df: pd.DataFrame | None = None,
     csv_splits_df: pd.DataFrame | None = None,
     avg_np_w: int | None = None,
+    map_cache_path: str | None = None,
 ) -> str:
     sport = resolve_sport(activity_row)
     sport_label = {"running": "Run", "cycling": "Ride", "swimming": "Swim"}.get(sport, sport.title())
@@ -863,7 +885,9 @@ def build_activity_report_html(
     total_duration_s = float(duration) if duration is not None and not pd.isna(duration) else None
 
     if sport == "running":
-        sport_body = _run_body(laps, hr_series, sport)
+        sport_body = _run_body(
+            laps, hr_series, sport, avg_pace_label=_activity_pace_label(activity_row)
+        )
     elif sport == "cycling":
         sport_body = _bike_body(laps, power_profile, hr_series, sport, avg_np_w=resolved_np)
     else:
@@ -900,6 +924,7 @@ def build_activity_report_html(
         effect_label=effect_label,
         structure_summary=structure_summary,
         location_name=location_name,
+        map_cache_path=map_cache_path,
     )
     return f"""<!DOCTYPE html>
 <html lang="en">

@@ -24,74 +24,272 @@ ATHLETE_MAX_HR = 195
 SPLIT_COLORS = LIST_COLORS
 
 
+def _js_round(value: float) -> int:
+    """Math.round semantics (half up), so report labels match the app exactly."""
+    return int(math.floor(value + 0.5))
+
+
 def _fmt_pace_short(seconds: float | None) -> str:
     if seconds is None:
         return "—"
-    seconds = int(round(seconds))
+    seconds = _js_round(seconds)
     return f"{seconds // 60}:{seconds % 60:02d}"
 
 
-def svg_pace_workout_chart(laps: list[dict], width: int = 380, height: int = 240) -> str:
-    """Strava-like pace bar chart from run laps (uniform bar color)."""
+# --- Workout analysis + Splits scaling: kept identical to frontend/src/components/WorkoutSplits.tsx ---
+
+WORKOUT_BAR_COLOR = "#a78bfa"
+WORKOUT_HR_COLOR = "#fb923c"
+WORKOUT_HR_COLOR_DEEP = "#c2410c"
+WORKOUT_MIN_BAR_PCT = 8
+SPLIT_BAR_MIN_PCT = 40
+REAL_LAP_MIN_KM = 0.2
+
+
+def _padded_scale(values: list[float], scale_values: list[float]) -> tuple[float, float]:
+    """Scale from laps >= 0.2 km (falls back to all values), padded by max(10, 15% of range)."""
+    src = scale_values or values
+    lo, hi = min(src), max(src)
+    pad = max(10.0, (hi - lo) * 0.15)
+    return lo - pad, hi + pad
+
+
+def _lap_hr(lap: dict) -> float | None:
+    try:
+        hr = float(lap.get("avg_hr"))
+    except (TypeError, ValueError):
+        return None
+    return hr if math.isfinite(hr) and hr > 0 else None
+
+
+def split_bar_pct(score: float | None, min_score: float, max_score: float) -> int:
+    """Splits bar width: min..max of the real laps maps to SPLIT_BAR_MIN_PCT..100%."""
+    if score is None or not math.isfinite(score):
+        return 0
+    if max_score <= min_score:
+        return 100
+    t = min(1.0, max(0.0, (score - min_score) / (max_score - min_score)))
+    return _js_round(SPLIT_BAR_MIN_PCT + (100 - SPLIT_BAR_MIN_PCT) * t)
+
+
+def _split_scale_bounds(laps: list[dict], score_fn) -> tuple[float, float]:
+    def dist(lap: dict) -> float:
+        try:
+            return float(lap.get("distance_km") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    all_scores = [s for s in (score_fn(l) for l in laps) if s is not None]
+    real = [
+        s
+        for s in (score_fn(l) for l in laps if not dist(l) > 0 or dist(l) >= REAL_LAP_MIN_KM)
+        if s is not None
+    ]
+    src = real or all_scores
+    return (min(src), max(src)) if src else (0.0, 0.0)
+
+
+def _run_speed_score(lap: dict) -> float | None:
+    pace = lap.get("avg_pace_s_km")
+    try:
+        pace = float(pace)
+    except (TypeError, ValueError):
+        return None
+    return 3600.0 / pace if pace > 0 and math.isfinite(pace) else None
+
+
+def _bike_np_score(lap: dict) -> float | None:
+    p = cycling_lap_power_w(lap)
+    return float(p) if p is not None else None
+
+
+def km_ticks(total_km: float) -> list[tuple[float, str]]:
+    """Distance ticks for the x axis: a round step giving at most 6 intervals (same rule as the app)."""
+    if not total_km or total_km <= 0:
+        return []
+    steps = [0.2, 0.5, 1, 2, 5, 10, 20, 25, 50, 100]
+    step = next((st for st in steps if total_km / st <= 6), 100)
+    ticks = []
+    i = 0
+    while i * step <= total_km + 1e-9:
+        km = round(i * step, 3)
+        ticks.append((km, f"{km:.1f}" if step < 1 else f"{km:g}"))
+        i += 1
+    return ticks
+
+
+def _svg_lap_bar_chart(
+    bars: list[dict],
+    y_labels: tuple[str, str, str],
+    avg_frac: float | None,
+    legend: str,
+    *,
+    total_km: float = 0.0,
+    width: int = 380,
+    band_h: int = 150,
+) -> str:
+    """Bars band (up) + mirrored HR band (down, same height, own HR scale).
+
+    bars: [{"w_frac", "h_frac", "hr"}], w_frac = share of total distance, h_frac in 0..1.
+    """
+    m_l, m_r, m_t, gap = 36, 12, 12, 4
+    inner_w = width - m_l - m_r
+    base_y = m_t + band_h
+    mirror_top = base_y + gap
+    axis_y = mirror_top + band_h + 14
+    legend_y = axis_y + 16
+    height = legend_y + 6
+
+    parts: list[str] = []
+    for frac, label in ((0.0, y_labels[0]), (0.5, y_labels[1]), (1.0, y_labels[2])):
+        y = m_t + frac * band_h
+        parts.append(
+            f'<line x1="{m_l}" y1="{y:.1f}" x2="{width - m_r}" y2="{y:.1f}" '
+            f'stroke="rgba(255,255,255,0.08)" stroke-width="1"/>'
+            f'<text x="{m_l - 6}" y="{y + 4:.1f}" text-anchor="end" font-size="10" '
+            f'fill="#71717a">{label}</text>'
+        )
+    if avg_frac is not None:
+        y = m_t + avg_frac * band_h
+        parts.append(
+            f'<line x1="{m_l}" y1="{y:.1f}" x2="{width - m_r}" y2="{y:.1f}" '
+            f'stroke="#71717a" stroke-width="1" stroke-dasharray="4 3"/>'
+        )
+
+    hrs = [b["hr"] for b in bars if b["hr"] is not None]
+    min_hr, max_hr = (min(hrs), max(hrs)) if hrs else (0.0, 0.0)
+
+    def hr_frac(hr: float) -> float:
+        # Lowest lap HR keeps a visible 15% stub, highest reaches the full band.
+        return 0.6 if max_hr == min_hr else 0.15 + (hr - min_hr) / (max_hr - min_hr) * 0.85
+
+    x = float(m_l)
+    for b in bars:
+        col_w = inner_w * b["w_frac"]
+        bar_w = max(col_w * 0.72, 2.0)
+        bx = x + (col_w - bar_w) / 2
+        h = max(b["h_frac"] * band_h, 4.0)
+        parts.append(
+            f'<rect x="{bx:.1f}" y="{base_y - h:.1f}" width="{bar_w:.1f}" height="{h:.1f}" '
+            f'rx="2" fill="{WORKOUT_BAR_COLOR}"/>'
+        )
+        if b["hr"] is not None:
+            hh = max(hr_frac(b["hr"]) * band_h, 4.0)
+            parts.append(
+                f'<rect x="{bx:.1f}" y="{mirror_top:.1f}" width="{bar_w:.1f}" height="{hh:.1f}" '
+                f'rx="2" fill="url(#hrMirror)" opacity="0.85"><title>{int(round(b["hr"]))} bpm</title></rect>'
+            )
+        x += col_w
+
+    parts.append(
+        f'<line x1="{m_l}" y1="{base_y:.1f}" x2="{width - m_r}" y2="{base_y:.1f}" '
+        f'stroke="rgba(255,255,255,0.18)" stroke-width="1"/>'
+    )
+    if hrs:
+        parts.append(
+            f'<text x="{m_l - 6}" y="{mirror_top + band_h:.1f}" text-anchor="end" font-size="9" '
+            f'font-weight="600" fill="{WORKOUT_HR_COLOR}">HR</text>'
+        )
+    ticks = km_ticks(total_km)
+    if ticks:
+        parts.append(
+            f'<text x="{m_l - 6}" y="{axis_y:.1f}" text-anchor="end" font-size="10" fill="#71717a">km</text>'
+        )
+    for km, label in ticks:
+        frac = km / total_km
+        anchor = "start" if frac <= 0 else "end" if frac >= 0.92 else "middle"
+        parts.append(
+            f'<text x="{m_l + frac * inner_w:.1f}" y="{axis_y:.1f}" text-anchor="{anchor}" '
+            f'font-size="10" fill="#71717a">{label}</text>'
+        )
+    parts.append(
+        f'<text x="{width - m_r}" y="{legend_y:.1f}" text-anchor="end" font-size="10" '
+        f'fill="#71717a">{legend}</text>'
+    )
+    return f"""
+    <svg viewBox="0 0 {width} {height}" width="100%" height="{height}" xmlns="http://www.w3.org/2000/svg">
+      <defs><linearGradient id="hrMirror" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="{WORKOUT_HR_COLOR}"/><stop offset="1" stop-color="{WORKOUT_HR_COLOR_DEEP}"/>
+      </linearGradient></defs>
+      {''.join(parts)}
+    </svg>"""
+
+
+def svg_pace_workout_chart(laps: list[dict], avg_pace_label: str | None = None) -> str:
+    """Run Workout analysis: pace bars (faster = taller) + mirrored HR bars."""
     usable = []
     for lap in laps:
         pace = lap.get("avg_pace_s_km")
         dist = float(lap.get("distance_km") or 0)
         if pace and dist > 0:
-            usable.append({"pace": float(pace), "dist": dist, "split": lap.get("split")})
-
+            usable.append({"pace": float(pace), "dist": dist, "hr": _lap_hr(lap)})
     if not usable:
         return ""
 
-    paces = [row["pace"] for row in usable]
-    min_p, max_p = min(paces), max(paces)
-    pad = max(15, (max_p - min_p) * 0.15)
-    y_min, y_max = min_p - pad, max_p + pad
-    avg_pace = sum(paces) / len(paces)
+    paces = [r["pace"] for r in usable]
+    y_min, y_max = _padded_scale(paces, [r["pace"] for r in usable if r["dist"] >= REAL_LAP_MIN_KM])
+    total = sum(r["dist"] for r in usable)
+    avg_pace = sum(r["pace"] * r["dist"] for r in usable) / total if total else sum(paces) / len(paces)
 
-    margin = dict(l=36, r=12, t=16, b=28)
-    inner_w = width - margin["l"] - margin["r"]
-    inner_h = height - margin["t"] - margin["b"]
-    total_dist = sum(row["dist"] for row in usable)
-    x = margin["l"]
+    def top_frac(pace: float) -> float:
+        return (pace - y_min) / (y_max - y_min)
 
-    def y_pos(pace: float) -> float:
-        ratio = (pace - y_min) / (y_max - y_min) if y_max > y_min else 0.5
-        return margin["t"] + ratio * inner_h
+    bars = [
+        {
+            "w_frac": r["dist"] / total if total else 1 / len(usable),
+            "h_frac": min(1.0, max(WORKOUT_MIN_BAR_PCT / 100, 1 - top_frac(r["pace"]))),
+            "hr": r["hr"],
+        }
+        for r in usable
+    ]
+    label = avg_pace_label or f"{_fmt_pace_short(avg_pace)} /km"
+    return _svg_lap_bar_chart(
+        bars,
+        (_fmt_pace_short(y_min), _fmt_pace_short((y_min + y_max) / 2), _fmt_pace_short(y_max)),
+        top_frac(avg_pace),
+        f"Avg pace · {label}",
+        total_km=total,
+    )
 
-    bars = []
-    for row in usable:
-        bar_w = inner_w * (row["dist"] / total_dist) if total_dist else inner_w / len(usable)
-        y_top = y_pos(row["pace"])
-        y_base = margin["t"] + inner_h
-        bar_h = max(4, y_base - y_top)
-        cx = x + bar_w / 2
-        bars.append(
-            f'<rect x="{x:.1f}" y="{y_top:.1f}" width="{max(bar_w - 1, 2):.1f}" '
-            f'height="{bar_h:.1f}" rx="2" fill="#a78bfa" opacity="1"/>'
-        )
-        x += bar_w
 
-    avg_y = y_pos(avg_pace)
-    tick_lines = []
-    for pace_val in [y_min, (y_min + y_max) / 2, y_max]:
-        y = y_pos(pace_val)
-        tick_lines.append(
-            f'<line x1="{margin["l"]}" y1="{y:.1f}" x2="{width - margin["r"]}" y2="{y:.1f}" '
-            f'stroke="rgba(255,255,255,0.08)" stroke-width="1"/>'
-        )
-        tick_lines.append(
-            f'<text x="{margin["l"] - 6}" y="{y + 4:.1f}" text-anchor="end" '
-            f'font-size="10" fill="#71717a">{_fmt_pace_short(pace_val)}</text>'
-        )
+def svg_bike_workout_chart(laps: list[dict], avg_np_w: int | None = None) -> str:
+    """Bike Workout analysis: lap NP bars (stronger = taller) + mirrored HR bars."""
+    usable = []
+    for lap in laps:
+        split = str(lap.get("split") or "").strip().lower()
+        if not split or "summary" in split:
+            continue
+        np_w = cycling_lap_power_w(lap)
+        dist = float(lap.get("distance_km") or 0)
+        if np_w is None or dist <= 0:
+            continue
+        usable.append({"np": float(np_w), "dist": dist, "hr": _lap_hr(lap)})
+    if not usable:
+        return ""
 
-    return f"""
-    <svg viewBox="0 0 {width} {height}" width="100%" height="{height}" xmlns="http://www.w3.org/2000/svg">
-      {''.join(tick_lines)}
-      <line x1="{margin['l']}" y1="{avg_y:.1f}" x2="{width - margin['r']}" y2="{avg_y:.1f}"
-            stroke="#71717a" stroke-width="1" stroke-dasharray="4 3"/>
-      {''.join(bars)}
-    </svg>"""
+    powers = [r["np"] for r in usable]
+    y_min, y_max = _padded_scale(powers, [r["np"] for r in usable if r["dist"] >= REAL_LAP_MIN_KM])
+    total = sum(r["dist"] for r in usable)
+
+    def top_frac(watts: float) -> float:
+        return (y_max - watts) / (y_max - y_min)
+
+    bars = [
+        {
+            "w_frac": r["dist"] / total if total else 1 / len(usable),
+            "h_frac": min(1.0, max(WORKOUT_MIN_BAR_PCT / 100, 1 - top_frac(r["np"]))),
+            "hr": r["hr"],
+        }
+        for r in usable
+    ]
+    has_avg = avg_np_w is not None
+    return _svg_lap_bar_chart(
+        bars,
+        (f"{_js_round(y_max)}", f"{_js_round((y_min + y_max) / 2)}", f"{_js_round(y_min)}"),
+        top_frac(float(avg_np_w)) if has_avg else None,
+        f"Avg NP · {_js_round(avg_np_w)} W" if has_avg else "NP per lap (W)",
+        total_km=total,
+    )
 
 
 def svg_run_splits_table(laps: list[dict], *, show_hr: bool = False, bar_color: str | None = None) -> str:
@@ -99,6 +297,7 @@ def svg_run_splits_table(laps: list[dict], *, show_hr: bool = False, bar_color: 
     rows_html = []
     paces = [lap.get("avg_pace_s_km") for lap in laps if lap.get("avg_pace_s_km")]
     fastest = min(paces) if paces else None
+    min_score, max_score = _split_scale_bounds(laps, _run_speed_score)
 
     for lap in laps:
         pace_s = lap.get("avg_pace_s_km")
@@ -108,8 +307,7 @@ def svg_run_splits_table(laps: list[dict], *, show_hr: bool = False, bar_color: 
         elev_txt = f"{int(round(elev))}" if elev is not None else "—"
 
         if pace_s and fastest:
-            intensity = fastest / pace_s
-            bar_pct = int(35 + 65 * min(intensity, 1.15))
+            bar_pct = split_bar_pct(_run_speed_score(lap), min_score, max_score)
             if bar_color:
                 row_color = bar_color
             elif pace_s <= fastest * 1.05:
@@ -117,7 +315,7 @@ def svg_run_splits_table(laps: list[dict], *, show_hr: bool = False, bar_color: 
             else:
                 row_color = "#6366f1"
         else:
-            bar_pct = 35
+            bar_pct = 0
             row_color = bar_color or "#3f3f46"
 
         hr_cell = ""
@@ -200,6 +398,7 @@ def svg_bike_np_splits_table(laps: list[dict], *, bar_color: str | None = None) 
         if p is not None:
             power_vals.append(float(p))
     peak = max(power_vals) if power_vals else None
+    min_score, max_score = _split_scale_bounds(laps, _bike_np_score)
 
     for lap in laps:
         dur_s = _lap_duration_s(lap)
@@ -211,7 +410,7 @@ def svg_bike_np_splits_table(laps: list[dict], *, bar_color: str | None = None) 
 
         if np_w is not None and peak:
             intensity = float(np_w) / peak
-            bar_pct = int(35 + 65 * min(intensity, 1.0))
+            bar_pct = split_bar_pct(float(np_w), min_score, max_score)
             if bar_color:
                 row_color = bar_color
             elif intensity >= 0.85:
@@ -219,7 +418,7 @@ def svg_bike_np_splits_table(laps: list[dict], *, bar_color: str | None = None) 
             else:
                 row_color = "#ff8f5c"
         else:
-            bar_pct = 35
+            bar_pct = 0
             row_color = bar_color or "#3f3f46"
 
         rows_html.append(

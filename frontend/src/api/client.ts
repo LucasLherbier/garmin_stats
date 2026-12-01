@@ -392,18 +392,21 @@ export const api = {
         },
       ),
     download: (activityId: number) => apiUrl(`/report/download/${activityId}`),
+    /** Freeze the page data; the link renders the same ActivityDetailView at /r/:token. */
     publish: (activityId: number) =>
       request<{
-        html: string;
+        html?: string | null;
         share_url: string | null;
         share_url_long?: string | null;
         share_expiry_days: number;
       }>(
-        apiUrl('/report/generate'),
+        apiUrl('/report/share'),
         {
           method: 'POST',
-          body: JSON.stringify({ activity_id: activityId, split_lists: [] }),
+          body: JSON.stringify({ activity_id: activityId }),
         },
       ),
+    shared: (token: string) =>
+      requestUncached<ActivityDetailPayload>(apiUrl(`/report/shared/${encodeURIComponent(token)}`)),
   },
 };

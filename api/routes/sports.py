@@ -1,3 +1,5 @@
+import json
+import logging
 from datetime import datetime
 
 import numpy as np
@@ -25,11 +27,20 @@ from actions.report_map import gpx_track_points
 from actions.sport_metrics import period_metrics
 from api.activity_facts import get_activity_facts
 from api.deps import get_query_fn
-from api.serializers import df_to_records, record_from_series, safe_float, safe_int, safe_str
+from api.serializers import (
+    df_to_records,
+    record_from_series,
+    safe_float,
+    safe_int,
+    safe_str,
+    sanitize_payload,
+)
 from utils import sql_queries as sql
 from utils.pipeline.fit_laps_export import fit_bytes_to_connect_lap_csv
 from utils.pipeline.workout_summaries.parse_laps import normalize_laps_from_csv
 from utils.utils_gcp import bucket, check_gcs_path_exists, query_bigquery_live, read_csv_from_gcs
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/sports", tags=["sports"])
 
@@ -233,13 +244,58 @@ def _load_activity_summary(activity_id: int, query) -> dict:
     return result
 
 
+def _assets_cache_path(base: str, activity_id: int) -> str:
+    return f"{base}/{activity_id}_assets.json"
+
+
+def _read_assets_cache(cache_path: str) -> dict | None:
+    try:
+        if not check_gcs_path_exists(cache_path):
+            return None
+        cached = json.loads(bucket.blob(cache_path).download_as_text())
+    except Exception:
+        logger.exception("Assets cache read failed: %s", cache_path)
+        return None
+    if not isinstance(cached, dict):
+        return None
+    # Guarantee the same keys as a freshly computed response.
+    return {**_empty_enrichment_fields(), **cached}
+
+
+def _write_assets_cache(cache_path: str, result: dict) -> None:
+    """Persist FIT-derived assets. A failed write never breaks the response."""
+    if all(value is None for value in result.values()):
+        # No raw files found yet: do not freeze an empty payload.
+        return
+    try:
+        bucket.blob(cache_path).upload_from_string(
+            json.dumps(sanitize_payload(result)),
+            content_type="application/json",
+        )
+    except Exception:
+        logger.exception("Assets cache write failed: %s", cache_path)
+
+
 def _load_activity_assets(activity_id: int, query) -> dict:
     row, sport_type = _load_activity_row(activity_id, query)
-    result = _empty_enrichment_fields()
     if not bucket:
-        return result
+        return _empty_enrichment_fields()
 
     base = _gcs_base_path(row.get("Day"), activity_id)
+    cache_path = _assets_cache_path(base, activity_id)
+    result = _read_assets_cache(cache_path)
+    if result is None:
+        result = _compute_activity_assets(activity_id, row, sport_type, base)
+        _write_assets_cache(cache_path, result)
+
+    # Live BigQuery workout_summaries overlay, never cached.
+    _apply_workout_summary(activity_id, sport_type, result)
+    return result
+
+
+def _compute_activity_assets(activity_id: int, row, sport_type: str, base: str) -> dict:
+    """FIT/GPX/TCX/CSV-derived assets (immutable once synced)."""
+    result = _empty_enrichment_fields()
     gpx_path = f"{base}/{activity_id}.gpx"
     csv_path = f"{base}/{activity_id}.csv"
     tcx_path = f"{base}/{activity_id}.tcx"
@@ -273,7 +329,7 @@ def _load_activity_assets(activity_id: int, query) -> dict:
                         result, power_profile_from_telemetry(df_tcx["Time"], df_tcx["Watts"])
                     )
     except Exception:
-        pass
+        logger.exception("TCX/power parse failed for activity %s", activity_id)
 
     try:
         if check_gcs_path_exists(fit_path):
@@ -304,12 +360,19 @@ def _load_activity_assets(activity_id: int, query) -> dict:
                     np_val = normalized_power_1hz(parse_fit_power_series(fit_content))
                     if np_val is not None:
                         result["avg_np_w"] = int(round(np_val))
-                if not result["power_profile"]:
-                    _apply_power_profile(result, power_profile_from_fit(fit_content))
     except Exception:
-        pass
+        logger.exception("FIT parse failed for activity %s", activity_id)
 
-    _apply_workout_summary(activity_id, sport_type, result)
+    # Power curve is independent of NP: avg_np_w is often already set from the
+    # FIT-derived lap CSV above, which used to skip this step silently.
+    if sport_type == "cycling" and not result["power_profile"] and fit_content is not None:
+        try:
+            _apply_power_profile(result, power_profile_from_fit(fit_content))
+        except Exception:
+            logger.exception("FIT power profile failed for activity %s", activity_id)
+        if not result["power_profile"]:
+            logger.warning("No power profile produced from FIT for activity %s", activity_id)
+
     return result
 
 

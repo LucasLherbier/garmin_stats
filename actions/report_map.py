@@ -15,6 +15,14 @@ logger = logging.getLogger(__name__)
 
 TILE_SIZE = 256
 OSM_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+# Tile sources tried in order; one source is used for the whole image (no mixed styles).
+TILE_PROVIDERS = (
+    ("carto", "https://a.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png",
+     "© OpenStreetMap contributors © CARTO"),
+    ("osm", OSM_TILE_URL, "© OpenStreetMap contributors"),
+)
+# Below this share of tiles downloaded, fall back to the SVG line drawing.
+MIN_TILE_COVERAGE = 0.5
 OSM_USER_AGENT = "GarminAnalytics/1.0 (activity report map; +https://garmin-stats.onrender.com)"
 ROUTE_COLOR = "#fc5200"
 ROUTE_WIDTH = 4
@@ -87,17 +95,53 @@ def _lat_lon_to_pixel(lat: float, lon: float, zoom: int) -> tuple[float, float]:
     return x, y
 
 
-def _fetch_osm_tile(z: int, x: int, y: int):
+def _fetch_tile(url_template: str, z: int, x: int, y: int, *, attempts: int = 2):
+    """Download one tile, retrying once. Returns a PIL image or None."""
     from PIL import Image
 
-    url = OSM_TILE_URL.format(z=z, x=x, y=y)
-    try:
-        resp = requests.get(url, timeout=8, headers={"User-Agent": OSM_USER_AGENT})
-        resp.raise_for_status()
-        return Image.open(io.BytesIO(resp.content)).convert("RGB")
-    except Exception as exc:
-        logger.warning("OSM tile fetch failed z=%s x=%s y=%s: %s", z, x, y, exc)
-        return None
+    url = url_template.format(z=z, x=x, y=y)
+    last_exc: Exception | None = None
+    for _ in range(attempts):
+        try:
+            resp = requests.get(url, timeout=8, headers={"User-Agent": OSM_USER_AGENT})
+            resp.raise_for_status()
+            return Image.open(io.BytesIO(resp.content)).convert("RGB")
+        except Exception as exc:  # noqa: BLE001 - logged below
+            last_exc = exc
+    logger.warning("Map tile fetch failed %s z=%s x=%s y=%s: %s", url_template, z, x, y, last_exc)
+    return None
+
+
+def _fetch_osm_tile(z: int, x: int, y: int):
+    """Backwards-compatible single OSM tile fetch."""
+    return _fetch_tile(OSM_TILE_URL, z, x, y)
+
+
+def _fetch_tile_grid(tile_coords: list[tuple[int, int]], zoom: int):
+    """Fetch every tile from the first provider with enough coverage.
+
+    Returns (tiles dict, attribution) or (None, None) when no provider reaches MIN_TILE_COVERAGE.
+    """
+    best: tuple[dict, str] | None = None
+    for name, url_template, attribution in TILE_PROVIDERS:
+        tiles = {}
+        failures = 0
+        max_failures = int(len(tile_coords) * (1 - MIN_TILE_COVERAGE))
+        for tx, ty in tile_coords:
+            tile = _fetch_tile(url_template, zoom, tx, ty)
+            if tile is not None:
+                tiles[(tx, ty)] = tile
+            else:
+                failures += 1
+                if failures > max_failures:
+                    break  # this source cannot reach the coverage threshold: try the next one
+        coverage = len(tiles) / len(tile_coords) if tile_coords else 0
+        if coverage == 1:
+            return tiles, attribution
+        logger.warning("Map tiles from %s: %d/%d downloaded", name, len(tiles), len(tile_coords))
+        if coverage >= MIN_TILE_COVERAGE and (best is None or len(tiles) > len(best[0])):
+            best = (tiles, attribution)
+    return best if best else (None, None)
 
 
 def png_route_map(
@@ -153,14 +197,14 @@ def png_route_map(
     tile_y1 = int(math.floor((world_bottom - 1) / TILE_SIZE))
 
     canvas = Image.new("RGB", (width, height), (236, 234, 228))
-    for tx in range(tile_x0, tile_x1 + 1):
-        for ty in range(tile_y0, tile_y1 + 1):
-            tile = _fetch_osm_tile(zoom, tx, ty)
-            if tile is None:
-                return None
-            paste_x = int(tx * TILE_SIZE - world_left)
-            paste_y = int(ty * TILE_SIZE - world_top)
-            canvas.paste(tile, (paste_x, paste_y))
+    coords = [(tx, ty) for tx in range(tile_x0, tile_x1 + 1) for ty in range(tile_y0, tile_y1 + 1)]
+    tiles, attribution = _fetch_tile_grid(coords, zoom)
+    if tiles is None:
+        return None
+    for (tx, ty), tile in tiles.items():
+        paste_x = int(tx * TILE_SIZE - world_left)
+        paste_y = int(ty * TILE_SIZE - world_top)
+        canvas.paste(tile, (paste_x, paste_y))
 
     def to_xy(lat: float, lon: float) -> tuple[float, float]:
         px_x, px_y = _lat_lon_to_pixel(lat, lon, zoom)
@@ -184,25 +228,67 @@ def png_route_map(
         width=2,
     )
 
+    if attribution:
+        # Tile licences require attribution on the image itself.
+        text_w = int(draw.textlength(attribution))
+        draw.rectangle((width - text_w - 8, height - 14, width, height), fill=(255, 255, 255))
+        draw.text((width - text_w - 4, height - 13), attribution, fill=(90, 90, 90))
+
     out = io.BytesIO()
     canvas.save(out, format="PNG", optimize=True)
     return out.getvalue()
 
 
-def png_route_map_data_uri(track_points: list[tuple[float, float]]) -> str | None:
+def cached_png_route_map(track_points: list[tuple[float, float]], cache_path: str | None) -> bytes | None:
+    """Map PNG from GCS cache when present; otherwise render once and store it.
+
+    A route never changes after sync, so tiles are downloaded at most once per activity.
+    Cache failures never break the report.
+    """
+    bucket = None
+    if cache_path:
+        try:
+            from utils.utils_gcp import bucket
+        except Exception:  # noqa: BLE001
+            bucket = None
+    if bucket is not None:
+        try:
+            blob = bucket.blob(cache_path)
+            if blob.exists():
+                return blob.download_as_bytes()
+        except Exception:
+            logger.exception("Map cache read failed: %s", cache_path)
+
     raw = png_route_map(track_points)
+    if raw and bucket is not None:
+        try:
+            bucket.blob(cache_path).upload_from_string(raw, content_type="image/png")
+        except Exception:
+            logger.exception("Map cache write failed: %s", cache_path)
+    return raw
+
+
+def png_route_map_data_uri(
+    track_points: list[tuple[float, float]], cache_path: str | None = None
+) -> str | None:
+    raw = cached_png_route_map(track_points, cache_path)
     if not raw:
         return None
     encoded = base64.b64encode(raw).decode("ascii")
     return f"data:image/png;base64,{encoded}"
 
 
-def html_route_map_embed(track_points: list[tuple[float, float]], *, height: int = 220) -> str:
-    """Static map for shared HTML: OSM screenshot PNG, else minimal SVG polyline."""
+def html_route_map_embed(
+    track_points: list[tuple[float, float]],
+    *,
+    height: int = 220,
+    cache_path: str | None = None,
+) -> str:
+    """Static map for shared HTML: map-tile screenshot PNG (GCS-cached), else minimal SVG polyline."""
     if len(track_points) < 2:
         return ""
 
-    data_uri = png_route_map_data_uri(track_points)
+    data_uri = png_route_map_data_uri(track_points, cache_path)
     if data_uri:
         return (
             f'<div class="map-wrap">'

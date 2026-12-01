@@ -517,6 +517,39 @@ def read_shared_report_html(token: str) -> str | None:
         return None
 
 
+def _valid_share_token(token: str) -> bool:
+    return bool(token) and "/" not in token and ".." not in token and len(token) <= 64
+
+
+def publish_shared_activity_json(payload_json: str) -> str | None:
+    """Store a frozen activity-page payload; return its share token (None on failure)."""
+    if bucket is None:
+        logger.warning("Bucket not initialized. Cannot publish shared activity.")
+        return None
+    token = secrets.token_urlsafe(8)
+    try:
+        blob = bucket.blob(f"reports/share/{token}.json")
+        blob.upload_from_string(payload_json, content_type="application/json")
+        return token
+    except Exception as e:
+        logger.error(f"Failed to publish shared activity: {e}")
+        return None
+
+
+def read_shared_activity_json(token: str) -> str | None:
+    """Load a frozen activity-page payload by share token (None when missing)."""
+    if not bucket or not _valid_share_token(token):
+        return None
+    gcs_path = f"reports/share/{token}.json"
+    try:
+        if not check_gcs_path_exists(gcs_path):
+            return None
+        return bucket.blob(gcs_path).download_as_text(encoding="utf-8")
+    except Exception as e:
+        logger.error(f"Failed to read shared activity {token}: {e}")
+        return None
+
+
 def save_to_gcs(data, gcs_path, content_type='application/octet-stream'):
     """Upload data (bytes or str) to GCS bucket."""
     if bucket is None:

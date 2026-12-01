@@ -1,32 +1,53 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { apiUrl } from '../api/client';
+import { api, apiUrl, type ActivityDetailPayload } from '../api/client';
+import { ActivityDetailView } from '../components/ActivityDetailView';
 
+type Loaded =
+  | { kind: 'activity'; detail: ActivityDetailPayload }
+  | { kind: 'legacy-html'; html: string };
+
+/**
+ * Public shared link (/r/:token).
+ * New links: frozen page data rendered with the SAME ActivityDetailView as /activities.
+ * Links created before that change: the old server-built HTML report, shown as-is.
+ */
 export function SharedReportPage() {
   const { token } = useParams<{ token: string }>();
-  const [html, setHtml] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!token) return;
     let cancelled = false;
 
-    async function load() {
+    async function load(shareToken: string) {
       setError(null);
-      setHtml(null);
+      setLoaded(null);
       try {
-        const res = await fetch(apiUrl(`/report/r/${token}`));
-        if (!res.ok) {
-          throw new Error(res.status === 404 ? 'Report not found or link expired.' : 'Failed to load report.');
+        const detail = await api.report.shared(shareToken);
+        if (!cancelled) setLoaded({ kind: 'activity', detail });
+        return;
+      } catch (sharedError) {
+        // Not a new-style share: try the legacy HTML report.
+        try {
+          const res = await fetch(apiUrl(`/report/r/${shareToken}`));
+          if (!res.ok) throw new Error('legacy report missing');
+          const html = await res.text();
+          if (!cancelled) setLoaded({ kind: 'legacy-html', html });
+        } catch {
+          if (!cancelled) {
+            setError(
+              sharedError instanceof Error && /expired/i.test(sharedError.message)
+                ? 'This share link has expired.'
+                : 'Report not found or link expired.',
+            );
+          }
         }
-        const text = await res.text();
-        if (!cancelled) setHtml(text);
-      } catch (e) {
-        if (!cancelled) setError(e instanceof Error ? e.message : 'Failed to load report.');
       }
     }
 
-    load();
+    void load(token);
     return () => {
       cancelled = true;
     };
@@ -41,15 +62,23 @@ export function SharedReportPage() {
     );
   }
 
-  if (!html) {
+  if (!loaded) {
     return <main className="page"><div className="loading">Loading report…</div></main>;
   }
 
+  if (loaded.kind === 'legacy-html') {
+    return (
+      <iframe
+        title="Activity report"
+        srcDoc={loaded.html}
+        style={{ width: '100%', height: '100dvh', border: 0, display: 'block' }}
+      />
+    );
+  }
+
   return (
-    <iframe
-      title="Activity report"
-      srcDoc={html}
-      style={{ width: '100%', height: '100dvh', border: 0, display: 'block' }}
-    />
+    <main className="page">
+      <ActivityDetailView detail={loaded.detail} />
+    </main>
   );
 }
