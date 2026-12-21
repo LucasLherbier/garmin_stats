@@ -204,3 +204,115 @@ def generate_text_with_fallbacks(
                 logger.warning("Gemini model %s failed: %s", model, exc)
             continue
     raise RuntimeError(f"Gemini request failed for all models: {last_error}") from last_error
+
+
+def chat_model() -> str:
+    """Chat model. GEMINI_CHAT_MODEL overrides the shared GEMINI_MODEL default."""
+    override = (os.environ.get("GEMINI_CHAT_MODEL") or "").strip()
+    return override or gemini_model()
+
+
+def chat_models_for_api() -> list[str]:
+    """GEMINI_CHAT_MODEL (or GEMINI_MODEL) plus GEMINI_MODEL_FALLBACKS."""
+    primary = chat_model()
+    raw = os.environ.get("GEMINI_MODEL_FALLBACKS", "").strip()
+    fallbacks = [m.strip() for m in raw.split(",") if m.strip()] if raw else []
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for name in [primary, *fallbacks]:
+        if name not in seen:
+            seen.add(name)
+            ordered.append(name)
+    return ordered
+
+
+def generate_with_tools(
+    contents: list[Any],
+    *,
+    system_instruction: str,
+    tools: list[Any] | None,
+    model: str | None = None,
+    max_output_tokens: int = 1024,
+    temperature: float | None = 0.2,
+) -> Any:
+    """One generate_content call with optional function declarations.
+
+    Automatic function calling stays off so the chat loop owns tool execution.
+    """
+    from google.genai import types
+
+    config_kwargs: dict[str, Any] = {
+        "max_output_tokens": max_output_tokens,
+        "system_instruction": system_instruction,
+        "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
+    }
+    if temperature is not None:
+        config_kwargs["temperature"] = temperature
+    if tools:
+        config_kwargs["tools"] = tools
+
+    client = get_client()
+    model_name = model or chat_model()
+    min_interval = _min_request_interval_s()
+    last_error: Exception | None = None
+
+    for attempt in range(_max_retries()):
+        _wait_for_rate_limit(min_interval)
+        try:
+            _mark_request_sent()
+            return client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
+        except Exception as exc:
+            last_error = exc
+            if _is_rate_limit_error(exc) and attempt + 1 < _max_retries():
+                delay = retry_delay_seconds(exc)
+                logger.warning(
+                    "Gemini rate limit on %s (attempt %s/%s); waiting %.0fs",
+                    model_name,
+                    attempt + 1,
+                    _max_retries(),
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+            raise
+
+    raise RuntimeError(f"Gemini request failed after retries: {last_error}") from last_error
+
+
+def generate_with_tools_fallbacks(
+    contents: list[Any],
+    *,
+    system_instruction: str,
+    tools: list[Any] | None,
+    max_output_tokens: int = 1024,
+    temperature: float | None = 0.2,
+) -> tuple[Any, str]:
+    """Try chat models in order; return (response, model_used)."""
+    last_error: Exception | None = None
+    for model in chat_models_for_api():
+        try:
+            response = generate_with_tools(
+                contents,
+                system_instruction=system_instruction,
+                tools=tools,
+                model=model,
+                max_output_tokens=max_output_tokens,
+                temperature=temperature,
+            )
+            return response, model
+        except Exception as exc:
+            last_error = exc
+            if _is_rate_limit_error(exc):
+                logger.warning("Gemini chat model %s rate limited: %s", model, exc)
+            else:
+                logger.warning("Gemini chat model %s failed: %s", model, exc)
+            continue
+    raise RuntimeError(f"Gemini chat request failed for all models: {last_error}") from last_error
+
+
+def is_quota_error(exc: BaseException) -> bool:
+    return _is_quota_error(exc) or _is_billing_error(exc)

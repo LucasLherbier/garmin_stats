@@ -82,6 +82,16 @@ export const NAV_ITEMS = [
       </svg>
     ),
   },
+  {
+    to: '/chat',
+    label: 'Chat',
+    shortLabel: 'Chat',
+    icon: (
+      <svg viewBox="0 0 24 24" aria-hidden>
+        <path d="M5 6h14a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H9l-4 3v-3H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1z" />
+      </svg>
+    ),
+  },
 ];
 
 export function BottomNav() {

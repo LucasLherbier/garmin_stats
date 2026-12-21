@@ -1,3 +1,4 @@
+import gzip
 import json
 import logging
 from datetime import datetime
@@ -22,6 +23,7 @@ from actions.power_curve import (
     parse_fit_power_series,
     power_profile_from_fit,
     power_profile_from_telemetry,
+    resample_power_to_1hz,
 )
 from actions.report_map import gpx_track_points
 from actions.sport_metrics import period_metrics
@@ -293,6 +295,119 @@ def _load_activity_assets(activity_id: int, query) -> dict:
     return result
 
 
+def _series_gcs_path(base: str, activity_id: int) -> str:
+    return f"{base}/{activity_id}_series.json.gz"
+
+
+def _read_activity_series(base: str, activity_id: int) -> dict | None:
+    """Load a precomputed series file. Missing or unreadable files return None."""
+    if not bucket:
+        return None
+    path = _series_gcs_path(base, activity_id)
+    try:
+        if not check_gcs_path_exists(path):
+            return None
+        payload = json.loads(
+            gzip.decompress(bucket.blob(path).download_as_bytes()).decode("utf-8")
+        )
+    except Exception:
+        logger.exception("Series read failed for activity %s", activity_id)
+        return None
+    if not isinstance(payload, dict):
+        return None
+    columns = payload.get("columns")
+    point_count = payload.get("point_count")
+    if not isinstance(columns, dict) or not isinstance(point_count, int) or point_count <= 0:
+        return None
+    elapsed = columns.get("elapsed_s")
+    if not isinstance(elapsed, list) or len(elapsed) != point_count:
+        return None
+    for values in columns.values():
+        if not isinstance(values, list) or len(values) != point_count:
+            return None
+    return payload
+
+
+def _series_times(series: dict) -> pd.Series:
+    start = pd.Timestamp(series.get("start_time"))
+    if start.tzinfo is not None:
+        start = start.tz_convert("UTC").tz_localize(None)
+    elapsed = pd.to_timedelta(series["columns"]["elapsed_s"], unit="s")
+    return pd.Series(start + elapsed)
+
+
+def _apply_series_assets(series: dict, sport_type: str, result: dict) -> None:
+    """Fill track, telemetry, NP, and power profile from a series payload."""
+    columns = series["columns"]
+    point_count = series["point_count"]
+    times = _series_times(series)
+
+    lat_col = columns.get("lat")
+    lon_col = columns.get("lon")
+    if isinstance(lat_col, list) and isinstance(lon_col, list):
+        track = []
+        for index in range(point_count):
+            lat = lat_col[index]
+            lon = lon_col[index]
+            if lat is not None and lon is not None:
+                track.append({"lat": lat, "lon": lon})
+        if track:
+            result["track"] = track
+
+    telemetry_df = pd.DataFrame({"Time": times})
+    if "hr" in columns:
+        telemetry_df["HeartRate"] = columns["hr"]
+    if "cadence" in columns:
+        telemetry_df["Cadence"] = columns["cadence"]
+    if "speed_mps" in columns:
+        telemetry_df["Speed"] = [
+            None if value is None else float(value) * 3.6
+            for value in columns["speed_mps"]
+        ]
+    if "watts" in columns:
+        telemetry_df["Watts"] = columns["watts"]
+    if "altitude_m" in columns:
+        telemetry_df["Altitude"] = columns["altitude_m"]
+    telemetry = _telemetry_from_dataframe(telemetry_df)
+    if telemetry:
+        result["telemetry"] = telemetry
+
+    header_avg_power = series.get("avg_power_w")
+    if header_avg_power is not None:
+        try:
+            result["avg_power_w"] = int(round(float(header_avg_power)))
+        except (TypeError, ValueError):
+            pass
+
+    header_np = series.get("garmin_np_w")
+    if header_np is not None:
+        try:
+            result["avg_np_w"] = int(round(float(header_np)))
+        except (TypeError, ValueError):
+            header_np = None
+
+    if sport_type == "cycling" and "watts" in columns:
+        watts = pd.Series(columns["watts"], dtype="float64")
+        if watts.notna().any():
+            _apply_power_profile(result, power_profile_from_telemetry(times, watts))
+            if result.get("avg_np_w") is None:
+                np_val = normalized_power_1hz(resample_power_to_1hz(times, watts))
+                if np_val is not None:
+                    result["avg_np_w"] = int(round(np_val))
+
+
+def _apply_fit_lap_splits(row, sport_type: str, fit_path: str, result: dict) -> bytes | None:
+    """Derive lap splits from FIT when no lap CSV is present. Returns FIT bytes if read."""
+    if result.get("splits") or not check_gcs_path_exists(fit_path):
+        return None
+    fit_content = bucket.blob(fit_path).download_as_bytes()
+    activity_type = safe_str(row.get("activityType")) or sport_type
+    derived = fit_bytes_to_connect_lap_csv(fit_content, activity_type=activity_type)
+    if derived is not None and not derived.empty:
+        _apply_lap_csv(derived, sport_type, result)
+    return fit_content
+
+
 def _compute_activity_assets(activity_id: int, row, sport_type: str, base: str) -> dict:
     """FIT/GPX/TCX/CSV-derived assets (immutable once synced)."""
     result = _empty_enrichment_fields()
@@ -301,6 +416,24 @@ def _compute_activity_assets(activity_id: int, row, sport_type: str, base: str) 
     tcx_path = f"{base}/{activity_id}.tcx"
     fit_path = f"{base}/{activity_id}.fit"
     fit_content: bytes | None = None
+
+    series = _read_activity_series(base, activity_id)
+    if series is not None:
+        try:
+            _apply_series_assets(series, sport_type, result)
+            try:
+                if check_gcs_path_exists(csv_path):
+                    _apply_lap_csv(read_csv_from_gcs(csv_path), sport_type, result)
+            except Exception:
+                pass
+            try:
+                _apply_fit_lap_splits(row, sport_type, fit_path, result)
+            except Exception:
+                logger.exception("FIT lap parse failed for activity %s", activity_id)
+            return result
+        except Exception:
+            logger.exception("Series assets failed for activity %s", activity_id)
+            result = _empty_enrichment_fields()
 
     try:
         if check_gcs_path_exists(gpx_path):

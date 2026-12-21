@@ -6,6 +6,7 @@ import logging
 from typing import Iterable
 
 from actions.parse_fit import fit_bytes_to_gpx, fit_track_points
+from utils.pipeline.activity_series import ensure_activity_series
 from utils.pipeline.fit_laps_export import fit_bytes_to_connect_lap_csv
 from utils.pipeline.garmin_client import is_personal_client
 from utils.utils_gcp import bucket, check_gcs_path_exists, upload_to_gcs
@@ -111,6 +112,7 @@ def upload_fit_derivatives(
                 "Activity %s: no GPS in FIT — skipping derived GPX.", activity_id
             )
 
+    ensure_activity_series(activity_id, base_path, fit_bytes=fit_bytes)
     return uploaded
 
 
@@ -148,6 +150,8 @@ def backfill_personal_activity_exports(
 
     if fit_bytes is None:
         return uploaded
+
+    ensure_activity_series(activity_id, base_path, fit_bytes=fit_bytes)
 
     if ".fit" in only and not check_gcs_path_exists(
         export_blob_path(base_path, activity_id, ".fit")
@@ -225,6 +229,8 @@ def download_activity_exports(
             data = client.download_activity(activity_id, dl_fmt=dl_fmt)
             upload_to_gcs(data, gcs_path, activity_id, ctype)
             uploaded.append(ext)
+            if ext == ".fit":
+                ensure_activity_series(activity_id, base_path, fit_bytes=data)
         except Exception as e:
             logger.warning(
                 "Format %s not available for activity %s: %s",
@@ -232,4 +238,6 @@ def download_activity_exports(
                 activity_id,
                 e,
             )
+    if check_gcs_path_exists(export_blob_path(base_path, activity_id, ".fit")):
+        ensure_activity_series(activity_id, base_path)
     return uploaded

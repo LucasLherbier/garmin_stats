@@ -19,3 +19,5 @@ fitparse>=1.2.0
 Pillow>=10.0.0
 APScheduler>=3.10.0
 cryptography>=41.0.0
+# Official MCP Python SDK. v2 renamed FastMCP to MCPServer.
+mcp>=2.3.0

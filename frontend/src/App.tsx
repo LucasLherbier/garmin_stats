@@ -2,6 +2,7 @@ import { BrowserRouter, Navigate, Route, Routes, useParams } from 'react-router-
 import { Layout } from './components/Layout';
 import { ActivityDetailPage } from './pages/ActivityDetailPage';
 import { SharedReportPage } from './pages/SharedReportPage';
+import { ChatPage } from './pages/ChatPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { RacePage } from './pages/RacePage';
 import { ResultsPage } from './pages/ResultsPage';
@@ -31,6 +32,7 @@ export default function App() {
           <Route path="stats/activity/:activityId" element={<LegacyActivityRedirect />} />
           <Route path=":sport/activity/:activityId" element={<LegacyActivityRedirect />} />
           <Route path="results" element={<ResultsPage />} />
+          <Route path="chat" element={<ChatPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>

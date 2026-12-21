@@ -138,6 +138,21 @@ async function requestUncached<T>(path: string, init?: RequestInit): Promise<T> 
 export const api = {
   health: () => request<{ status: string }>(apiUrl('/health')),
 
+  chat: async (messages: Array<{ role: 'user' | 'assistant'; content: string }>, secret: string) => {
+    try {
+      return await requestUncached<{ reply: string }>(apiUrl('/chat'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Chat-Secret': secret },
+        body: JSON.stringify({ messages }),
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message === 'Not Found') {
+        throw new Error('Chat secret was not accepted.');
+      }
+      throw err;
+    }
+  },
+
   overview: {
     weeklyTotals: () => request<import('../types').WeeklyTotals>(apiUrl('/overview/weekly-totals')),
     volumeChart: (sport: string, timeRange: string, granularity: string) =>

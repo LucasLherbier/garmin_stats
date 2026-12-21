@@ -1,4 +1,8 @@
+import math
 import os
+import re
+from datetime import date
+
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -832,5 +836,176 @@ def get_activity_report_query(activity_id):
         FROM {ACTIVITIES} a
         LEFT JOIN {WORKOUT_SUMMARIES} ws ON a.activityId = ws.activityId
         WHERE a.activityId = {int(activity_id)}
+        LIMIT 1
+    """
+
+
+_MCP_ROW_LIMIT = 100
+_MCP_SPORT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_ -]{0,39}$")
+
+
+def _mcp_iso_date(value: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        raise ValueError("invalid date")
+    date.fromisoformat(value)
+    return value
+
+
+def _mcp_limit(limit: int) -> int:
+    if isinstance(limit, bool):
+        raise ValueError("invalid limit")
+    value = int(limit)
+    if value < 1 or value > _MCP_ROW_LIMIT:
+        raise ValueError("invalid limit")
+    return value
+
+
+def _mcp_sport_sql(sport: str | None) -> str:
+    if sport is None or sport == "":
+        return ""
+    if not _MCP_SPORT_RE.fullmatch(sport):
+        raise ValueError("invalid sport")
+    escaped = sport.replace("'", "''")
+    return f"AND LOWER(act.activityTypeGrouped) = LOWER('{escaped}')"
+
+
+def _mcp_distance_sql(min_distance_km: float | None) -> str:
+    if min_distance_km is None:
+        return ""
+    if isinstance(min_distance_km, bool) or not isinstance(min_distance_km, (int, float)):
+        raise ValueError("invalid min_distance_km")
+    distance = float(min_distance_km)
+    if not math.isfinite(distance) or distance < 0 or distance > 10000:
+        raise ValueError("invalid min_distance_km")
+    return f"AND act.distance >= {distance:.4f}"
+
+
+def _mcp_activity_id(activity_id: int) -> int:
+    if isinstance(activity_id, bool):
+        raise ValueError("invalid activity_id")
+    value = int(activity_id)
+    if value <= 0 or value > 9_999_999_999_999:
+        raise ValueError("invalid activity_id")
+    return value
+
+
+def _mcp_activity_list_query(
+    tag: str,
+    start_date: str,
+    end_date: str,
+    sport: str | None,
+    limit: int,
+    distance_sql: str,
+) -> str:
+    """Date-bounded activity list. `tag` is a SQL comment the test stub dispatches on."""
+    start = _mcp_iso_date(start_date)
+    end = _mcp_iso_date(end_date)
+    cap = _mcp_limit(limit)
+    sport_sql = _mcp_sport_sql(sport)
+    return f"""
+        -- mcp:{tag}
+        WITH bounded AS (
+            SELECT
+                act.activityId,
+                act.startTimeLocal,
+                act.activityTypeGrouped,
+                act.activityName,
+                act.distance,
+                act.duration,
+                act.averageHR,
+                act.elevationGain
+            FROM {ACTIVITIES} act
+            WHERE DATE(act.startTimeLocal) >= DATE('{start}')
+              AND DATE(act.startTimeLocal) <= DATE('{end}')
+              {sport_sql}
+              {distance_sql}
+            ORDER BY act.startTimeLocal DESC
+            LIMIT {cap}
+        )
+        SELECT
+            b.activityId AS activity_id,
+            FORMAT_DATE('%Y-%m-%d', DATE(b.startTimeLocal)) AS activity_date,
+            b.activityTypeGrouped AS sport,
+            b.activityName AS name,
+            b.distance AS distance_km,
+            b.duration AS duration_s,
+            b.averageHR AS avg_hr_bpm,
+            b.elevationGain AS elevation_gain_m,
+            ws.laps AS laps
+        FROM bounded b
+        LEFT JOIN {WORKOUT_SUMMARIES} ws
+          ON ws.activityId = b.activityId
+         AND DATE(ws.startTimeLocal) >= DATE('{start}')
+         AND DATE(ws.startTimeLocal) <= DATE('{end}')
+        ORDER BY b.startTimeLocal DESC
+        LIMIT {cap}
+    """
+
+
+def get_mcp_recent_activities_query(start_date: str, end_date: str, sport: str | None = None, limit: int = 100) -> str:
+    """Activities in [start_date, end_date], newest first. Dates are YYYY-MM-DD."""
+    return _mcp_activity_list_query("recent_activities", start_date, end_date, sport, limit, "")
+
+
+def get_mcp_search_activities_query(
+    start_date: str,
+    end_date: str,
+    sport: str | None = None,
+    min_distance_km: float | None = None,
+    limit: int = 100,
+) -> str:
+    """Same list as recent activities, plus an optional minimum distance in kilometers."""
+    return _mcp_activity_list_query(
+        "search_activities",
+        start_date,
+        end_date,
+        sport,
+        limit,
+        _mcp_distance_sql(min_distance_km),
+    )
+
+
+def get_mcp_training_totals_query(start_date: str, end_date: str) -> str:
+    """Per-sport totals for a closed local-date window."""
+    start = _mcp_iso_date(start_date)
+    end = _mcp_iso_date(end_date)
+    return f"""
+        -- mcp:training_totals
+        SELECT
+            act.activityTypeGrouped AS sport,
+            COUNT(*) AS activity_count,
+            SUM(act.distance) AS distance_km,
+            SUM(act.duration) AS duration_s,
+            SUM(act.elevationGain) AS elevation_gain_m
+        FROM {ACTIVITIES} act
+        WHERE DATE(act.startTimeLocal) >= DATE('{start}')
+          AND DATE(act.startTimeLocal) <= DATE('{end}')
+        GROUP BY sport
+        ORDER BY duration_s DESC
+        LIMIT 50
+    """
+
+
+def get_mcp_activity_detail_query(activity_id: int) -> str:
+    """One activity by id. LIMIT 1 is the bound; the id is not a date window."""
+    activity = _mcp_activity_id(activity_id)
+    return f"""
+        -- mcp:activity_detail
+        SELECT
+            act.activityId AS activity_id,
+            FORMAT_DATE('%Y-%m-%d', DATE(act.startTimeLocal)) AS activity_date,
+            act.activityTypeGrouped AS sport,
+            act.activityName AS name,
+            act.distance AS distance_km,
+            act.duration AS duration_s,
+            act.averageHR AS avg_hr_bpm,
+            act.elevationGain AS elevation_gain_m,
+            ws.structure_summary AS structure_summary,
+            ws.lap_count AS lap_count,
+            ws.laps AS laps
+        FROM {ACTIVITIES} act
+        LEFT JOIN {WORKOUT_SUMMARIES} ws
+          ON ws.activityId = act.activityId
+        WHERE act.activityId = {activity}
         LIMIT 1
     """
