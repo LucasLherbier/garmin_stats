@@ -9,7 +9,7 @@ from api.activity_facts import get_activity_facts
 from api.deps import get_query_fn
 from api.serializers import df_to_records
 from utils import sql_queries as sql
-from utils.pipeline.preprocess_activities import TRAINING_RACE_PERIODS
+from utils.pipeline.race_periods import TRAINING_RACE_PERIODS
 
 router = APIRouter(prefix="/overview", tags=["overview"])
 BENCHMARK_WINDOWS = ("last_1", "last_4", "last_12", "last_18", "last_all")

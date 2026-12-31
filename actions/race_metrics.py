@@ -9,7 +9,7 @@ import pandas as pd
 
 from actions import utils as ut
 from api.serializers import safe_float, safe_str
-from utils.pipeline.preprocess_activities import TRAINING_RACE_PERIODS
+from utils.pipeline.race_periods import TRAINING_RACE_PERIODS
 
 # Same buckets as Race prep → Gym tab (api/routes/race.py RACE_ACTIVITY_SPORTS).
 GYM_ACTIVITY_TYPES = frozenset({"musculation", "gym_fitness", "physical_reinforcement"})

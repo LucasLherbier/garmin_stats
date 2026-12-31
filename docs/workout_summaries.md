@@ -14,7 +14,7 @@ All parse, scope, skip-existing, and upload logic lives there. Callers only invo
 
 ## Scope
 
-Only activities whose **local start date** falls in `WORKOUT_SUMMARY_RACE_PERIODS` (`utils/pipeline/workout_summaries/constants.py`):
+Only activities whose **local start date** falls in `WORKOUT_SUMMARY_RACE_PERIODS`, derived in `utils/pipeline/race_periods.py` from `TRAINING_RACE_PERIODS` (periods starting on or after 2024-12-30) and re-exported by `utils/pipeline/workout_summaries/constants.py`:
 
 | Start | End | Race |
 |-------|-----|------|
@@ -23,12 +23,14 @@ Only activities whose **local start date** falls in `WORKOUT_SUMMARY_RACE_PERIOD
 | 2025-09-29 | 2025-12-07 | California International Marathon 2025 |
 | 2025-12-29 | 2026-03-28 | Oceanside 2026 |
 | 2026-05-18 | 2026-09-13 | Nice 2026 |
+| 2026-09-21 | 2026-11-22 | Cozumel 2026 |
+| 2026-12-28 | 2027-04-19 | Boston 2027 |
 
 Sports: **running**, **cycling**, **swimming** (`SUPPORTED_SPORTS`).
 
-This is a **subset** of `TRAINING_RACE_PERIODS` in `preprocess_activities.py` (historical races are not summarized).
+This is a **derived subset** of `TRAINING_RACE_PERIODS` in `utils/pipeline/race_periods.py`, the single source of truth for race periods (historical races are not summarized). Adding a race there is enough; do not copy the list.
 
-**Parser version:** `PARSER_VERSION` in `constants.py` (currently **1.8**). Bump when lap/phase/structure logic changes, then backfill with `--force`.
+**Parser version:** `PARSER_VERSION` in `constants.py` (currently **1.9**). Bump when lap/phase/structure logic changes, then backfill with `--force`.
 
 ---
 
