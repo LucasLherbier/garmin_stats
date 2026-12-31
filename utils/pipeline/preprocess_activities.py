@@ -150,7 +150,7 @@ TRAINING_RACE_PERIODS = [
     {'start': '2025-12-29', 'end': '2026-03-28', 'distance': '70.3', 'race': 'Oceanside 2026'},
     {'start': '2026-05-18', 'end': '2026-09-13', 'distance': '70.3', 'race': 'World Championships Nice 2026'},
     {'start': '2026-09-21', 'end': '2026-11-22', 'distance': '140.6', 'race': 'Cozumel 2026'},
-    {'start': '2026-12-28', 'end': '2027-04-19', 'distance': '', 'race': 'Boston Marathon 2027'},
+    {'start': '2026-12-28', 'end': '2027-04-19', 'distance': 'Marathon', 'race': 'Boston 2027'},
 ]
 
 OFF_SEASON_FALSE_PERIODS = [
